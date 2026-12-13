@@ -116,14 +116,22 @@ type change struct {
 	spool string // file in the spool holding the body, for kindFile
 	mode  os.FileMode
 	size  int64
+	// opaque marks a directory made where a deletion stood: the base below it
+	// stays hidden (overlayfs's "opaque" directory), or the deleted content
+	// would come back the moment the name is reused.
+	opaque bool
 }
 
 // Overlay is a read-only filesystem plus the changes made to it.
 type Overlay struct {
-	mu       sync.RWMutex
-	base     filesystem.Filesystem
-	spool    string
-	changes  map[string]*change
+	mu      sync.RWMutex
+	base    filesystem.Filesystem
+	spool   string
+	changes map[string]*change
+	// below counts, for each directory path, the live (not deleted) changes
+	// beneath it, so "a directory exists because something sits in it" is a map
+	// lookup and not a walk of every change.
+	below    map[string]int
 	seq      int
 	closed   bool
 	ownSpool bool
@@ -146,7 +154,7 @@ func New(base filesystem.Filesystem, opts ...Option) (*Overlay, error) {
 	if base == nil {
 		return nil, errors.New("overlay: no base filesystem")
 	}
-	o := &Overlay{base: base, changes: map[string]*change{}}
+	o := &Overlay{base: base, changes: map[string]*change{}, below: map[string]int{}}
 	for _, opt := range opts {
 		opt(o)
 	}
@@ -186,11 +194,80 @@ func (o *Overlay) lookup(p string) (*change, bool) {
 	// A deleted directory shadows everything beneath it, or a delete would have
 	// to walk the base to find what it hides -- and the base may be large.
 	for d := path.Dir(p); d != "." && d != "/"; d = path.Dir(d) {
-		if c, ok := o.changes[d]; ok && c.kind == kindGone {
+		if c, ok := o.changes[d]; ok && hides(c) {
 			return nil, true
 		}
 	}
 	return nil, false
+}
+
+// hides says whether the change c, standing at a directory's path, keeps the
+// base's children below it from showing: a tombstone, an opaque directory, or a
+// file (which has no children at all).
+func hides(c *change) bool {
+	return c.kind == kindGone || c.kind == kindFile || (c.kind == kindDir && c.opaque)
+}
+
+// entryIsDir answers what the merged view holds at cp: whether it is a
+// directory, or ErrNotFound. A directory that exists only because a changed
+// entry sits beneath it counts.
+func (o *Overlay) entryIsDir(cp string) (bool, error) {
+	c, gone := o.lookup(cp)
+	if gone {
+		// A tombstone at cp itself is final. Below a hiding ancestor (a deleted or
+		// remade directory) the base is shadowed, but a change written since still
+		// makes cp a directory.
+		if c == nil && o.below[cp] > 0 {
+			return true, nil
+		}
+		return false, ErrNotFound
+	}
+	if c != nil {
+		return c.kind == kindDir, nil
+	}
+	if st, err := o.base.Stat(cp); err == nil {
+		return st.Mode()&0o170000 == 0o040000, nil
+	}
+	if o.below[cp] > 0 {
+		return true, nil
+	}
+	return false, ErrNotFound
+}
+
+// put records the change c at p, keeping below in step.
+func (o *Overlay) put(p string, c *change) {
+	o.unlive(p)
+	o.changes[p] = c
+	if c.kind != kindGone {
+		for d := path.Dir(p); d != "." && d != "/"; d = path.Dir(d) {
+			o.below[d]++
+		}
+	}
+}
+
+// unlive takes p's current change out of the below counts.
+func (o *Overlay) unlive(p string) {
+	old, ok := o.changes[p]
+	if !ok || old.kind == kindGone {
+		return
+	}
+	for d := path.Dir(p); d != "." && d != "/"; d = path.Dir(d) {
+		if o.below[d]--; o.below[d] <= 0 {
+			delete(o.below, d)
+		}
+	}
+}
+
+// dropBelow forgets every change under directory cp, freeing its working
+// copies: a deleted directory takes its changed children with it.
+func (o *Overlay) dropBelow(cp string) {
+	for p, c := range o.changes {
+		if strings.HasPrefix(p, cp+"/") {
+			o.release(c)
+			o.unlive(p)
+			delete(o.changes, p)
+		}
+	}
 }
 
 func (o *Overlay) Close() error {
@@ -271,6 +348,35 @@ func (o *Overlay) WriteFile(p string, data []byte, perm os.FileMode) error {
 	if cp == "" || cp == "." {
 		return errors.New("overlay: a file with no name")
 	}
+	return o.writeLocked(cp, data, perm)
+}
+
+// checkParents refuses a write below an ancestor that cannot hold it: a deleted
+// one (ErrNotFound) or a file (ErrNotDirectory). Directories that do not exist
+// yet are fine; writing creates them. Letting either in left a live child under
+// a tombstone or a file, which a later MkDir of that path then discarded.
+func (o *Overlay) checkParents(cp string) error {
+	for d := path.Dir(cp); d != "." && d != "/"; d = path.Dir(d) {
+		if c, ok := o.changes[d]; ok && c.kind == kindGone {
+			return ErrNotFound
+		}
+		if isDir, err := o.entryIsDir(d); err == nil && !isDir {
+			return ErrNotDirectory
+		}
+	}
+	return nil
+}
+
+// writeLocked is WriteFile with the lock held and the path cleaned.
+func (o *Overlay) writeLocked(cp string, data []byte, perm os.FileMode) error {
+	if err := o.checkParents(cp); err != nil {
+		return err
+	}
+	// A file cannot take the place of a directory that is there: that is
+	// open(2) with O_WRONLY on a directory.
+	if isDir, err := o.entryIsDir(cp); err == nil && isDir {
+		return ErrIsDirectory
+	}
 	// A rewrite replaces the working copy it finds: count only the difference.
 	live := o.spoolBytes + int64(len(data))
 	if old, ok := o.changes[cp]; ok && old.kind == kindFile {
@@ -288,7 +394,7 @@ func (o *Overlay) WriteFile(p string, data []byte, perm os.FileMode) error {
 		perm = 0o644
 	}
 	o.release(o.changes[cp])
-	o.changes[cp] = &change{kind: kindFile, spool: name, mode: perm, size: int64(len(data))}
+	o.put(cp, &change{kind: kindFile, spool: name, mode: perm, size: int64(len(data))})
 	o.spoolBytes += int64(len(data))
 	return nil
 }
@@ -316,17 +422,32 @@ func (o *Overlay) MkDir(p string, perm os.FileMode) error {
 	if cp == "" || cp == "." {
 		return errors.New("overlay: a directory with no name")
 	}
-	if c, gone := o.lookup(cp); !gone && c != nil {
+	// mkdir(2): a parent that is deleted is ENOENT, one that is a file ENOTDIR.
+	if err := o.checkParents(cp); err != nil {
+		return err
+	}
+	c, gone := o.lookup(cp)
+	if !gone && c != nil {
 		return ErrExists
 	} else if !gone && c == nil {
 		if _, err := o.base.Stat(cp); err == nil {
 			return ErrExists
 		}
 	}
+	// A directory that exists only through the changes beneath it exists.
+	if c == nil && o.below[cp] > 0 {
+		return ErrExists
+	}
 	if perm == 0 {
 		perm = 0o755
 	}
-	o.changes[cp] = &change{kind: kindDir, mode: perm}
+	// A directory made where a deletion stood starts empty: it hides the base
+	// below it, and any change left under the old one.
+	if gone {
+		o.dropBelow(cp)
+	}
+	o.release(o.changes[cp])
+	o.put(cp, &change{kind: kindDir, mode: perm, opaque: gone})
 	return nil
 }
 
@@ -339,19 +460,18 @@ func (o *Overlay) DeleteFile(p string) error {
 		return ErrClosed
 	}
 	cp := clean(p)
-	if _, gone := o.lookup(cp); gone {
-		return ErrNotFound
+	if cp == "" || cp == "." {
+		return errors.New("overlay: a file with no name")
 	}
-	if c, ok := o.changes[cp]; ok && c.kind == kindDir {
+	isDir, err := o.entryIsDir(cp)
+	if err != nil {
+		return ErrNotFound // entryIsDir's only error
+	}
+	if isDir {
 		return ErrIsDirectory
 	}
-	if _, ok := o.changes[cp]; !ok {
-		if _, err := o.base.Stat(cp); err != nil {
-			return ErrNotFound
-		}
-	}
 	o.release(o.changes[cp])
-	o.changes[cp] = &change{kind: kindGone}
+	o.put(cp, &change{kind: kindGone})
 	return nil
 }
 
@@ -363,29 +483,77 @@ func (o *Overlay) DeleteDir(p string) error {
 		return ErrClosed
 	}
 	cp := clean(p)
-	if _, gone := o.lookup(cp); gone {
-		return ErrNotFound
+	if cp == "" || cp == "." {
+		return errors.New("overlay: a directory with no name")
 	}
+	isDir, err := o.entryIsDir(cp)
+	if err != nil {
+		return err
+	}
+	if !isDir {
+		return ErrNotDirectory
+	}
+	// The directory goes with everything changed beneath it, which would
+	// otherwise stay visible: lookup answers from the changes first.
+	o.dropBelow(cp)
 	o.release(o.changes[cp])
-	o.changes[cp] = &change{kind: kindGone}
+	o.put(cp, &change{kind: kindGone})
 	return nil
 }
 
-// Rename is a read and two writes, which is what it costs here: the point of
-// the spool is that those are cheap.
+// Rename moves a file, under one write lock: no writer can land between the
+// read and the delete and be lost. A file with a working copy moves its
+// spool entry (no bytes are copied); a file still in the base is read once and
+// written. Renaming a path onto itself does nothing, as rename(2) says. A
+// directory is refused with ErrIsDirectory: moving one would mean re-rooting
+// everything the base holds beneath it.
 func (o *Overlay) Rename(from, to string) error {
-	data, err := o.ReadFile(from)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return ErrClosed
+	}
+	cf, ct := clean(from), clean(to)
+	if cf == "" || ct == "" {
+		return errors.New("overlay: a file with no name")
+	}
+	isDir, err := o.entryIsDir(cf)
 	if err != nil {
 		return err
 	}
-	st, err := o.Stat(from)
+	if isDir {
+		return ErrIsDirectory
+	}
+	if cf == ct {
+		return nil
+	}
+	if d, err := o.entryIsDir(ct); err == nil && d {
+		return ErrIsDirectory
+	}
+	// cf is a file, so a path inside it is refused here as ErrNotDirectory.
+	if err := o.checkParents(ct); err != nil {
+		return err
+	}
+	if c := o.changes[cf]; c != nil && c.kind == kindFile {
+		o.release(o.changes[ct])
+		o.put(ct, c)
+		o.put(cf, &change{kind: kindGone})
+		return nil
+	}
+	st, err := o.base.Stat(cf)
+	if err != nil {
+		return ErrNotFound
+	}
+	data, err := o.base.ReadFile(cf)
 	if err != nil {
 		return err
 	}
-	if err := o.WriteFile(to, data, os.FileMode(st.Mode()&0o777)); err != nil {
+	perm := os.FileMode(st.Mode() & 0o777)
+	if err := o.writeLocked(ct, data, perm); err != nil {
 		return err
 	}
-	return o.DeleteFile(from)
+	o.put(cf, &change{kind: kindGone})
+	return nil
 }
 
 // ReadLink asks the base: nothing in the upper layer makes links.
@@ -412,8 +580,18 @@ func (o *Overlay) ListDir(dir string) ([]filesystem.DirEntry, error) {
 		return nil, ErrNotFound
 	}
 
+	// A file lists nothing; an opaque directory lists only what was made in it.
+	hiddenBase := false
+	if c := o.changes[cd]; c != nil {
+		if c.kind == kindFile {
+			return nil, ErrNotDirectory
+		}
+		hiddenBase = c.opaque
+	}
 	kinds := map[string]bool{} // name -> is a directory
-	if entries, err := o.base.ListDir(cd); err == nil {
+	if hiddenBase {
+		// the base is not asked
+	} else if entries, err := o.base.ListDir(cd); err == nil {
 		for _, e := range entries {
 			kinds[e.Name()] = e.FileType() == fileTypeDir
 		}
