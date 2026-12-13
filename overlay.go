@@ -351,8 +351,27 @@ func (o *Overlay) WriteFile(p string, data []byte, perm os.FileMode) error {
 	return o.writeLocked(cp, data, perm)
 }
 
+// checkParents refuses a write below an ancestor that cannot hold it: a deleted
+// one (ErrNotFound) or a file (ErrNotDirectory). Directories that do not exist
+// yet are fine; writing creates them. Letting either in left a live child under
+// a tombstone or a file, which a later MkDir of that path then discarded.
+func (o *Overlay) checkParents(cp string) error {
+	for d := path.Dir(cp); d != "." && d != "/"; d = path.Dir(d) {
+		if c, ok := o.changes[d]; ok && c.kind == kindGone {
+			return ErrNotFound
+		}
+		if isDir, err := o.entryIsDir(d); err == nil && !isDir {
+			return ErrNotDirectory
+		}
+	}
+	return nil
+}
+
 // writeLocked is WriteFile with the lock held and the path cleaned.
 func (o *Overlay) writeLocked(cp string, data []byte, perm os.FileMode) error {
+	if err := o.checkParents(cp); err != nil {
+		return err
+	}
 	// A file cannot take the place of a directory that is there: that is
 	// open(2) with O_WRONLY on a directory.
 	if isDir, err := o.entryIsDir(cp); err == nil && isDir {
@@ -506,6 +525,10 @@ func (o *Overlay) Rename(from, to string) error {
 	}
 	if d, err := o.entryIsDir(ct); err == nil && d {
 		return ErrIsDirectory
+	}
+	// cf is a file, so a path inside it is refused here as ErrNotDirectory.
+	if err := o.checkParents(ct); err != nil {
+		return err
 	}
 	if c := o.changes[cf]; c != nil && c.kind == kindFile {
 		o.release(o.changes[ct])
