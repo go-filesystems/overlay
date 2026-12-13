@@ -476,14 +476,15 @@ func (o *Overlay) Rename(from, to string) error {
 		o.changes[cf] = &change{kind: kindGone}
 		return nil
 	}
+	st, err := o.base.Stat(cf)
+	if err != nil {
+		return ErrNotFound
+	}
 	data, err := o.base.ReadFile(cf)
 	if err != nil {
 		return err
 	}
-	perm := os.FileMode(0o644)
-	if st, err := o.base.Stat(cf); err == nil {
-		perm = os.FileMode(st.Mode() & 0o777)
-	}
+	perm := os.FileMode(st.Mode() & 0o777)
 	if err := o.writeLocked(ct, data, perm); err != nil {
 		return err
 	}

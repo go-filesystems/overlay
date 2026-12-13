@@ -7,6 +7,8 @@ import (
 	"errors"
 	"sync"
 	"testing"
+
+	filesystem "github.com/go-filesystems/interface"
 )
 
 // Regression tests for the 2026-12-11 audit (issues #14 and #15).
@@ -344,5 +346,34 @@ func TestRenameOverTheSpoolLimitKeepsTheSource(t *testing.T) {
 	mustRead(t, o, "a", "0123456789")
 	if _, err := o.ReadFile("b"); err == nil {
 		t.Fatal("a refused rename created the target")
+	}
+}
+
+// statOnce answers the first Stat of a path and refuses the later ones, as a
+// base that changes under the overlay does.
+type statOnce struct {
+	*fakeBase
+	seen map[string]bool
+}
+
+func (s *statOnce) Stat(p string) (filesystem.Stat, error) {
+	if s.seen[p] {
+		return nil, errors.New("gone")
+	}
+	s.seen[p] = true
+	return s.fakeBase.Stat(p)
+}
+
+func TestRenameOfABaseFileThatVanishedIsNotFound(t *testing.T) {
+	b := &statOnce{fakeBase: &fakeBase{files: map[string]string{"a": "1"}}, seen: map[string]bool{}}
+	o, err := New(b, WithSpool(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Rename("a", "b"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Rename of a vanished file: %v", err)
+	}
+	if len(o.changes) != 0 {
+		t.Fatalf("a failed rename left %d changes", len(o.changes))
 	}
 }
