@@ -332,3 +332,17 @@ func TestRenameOfAnUnreadableBaseFileChangesNothing(t *testing.T) {
 		t.Fatalf("a failed rename left %d changes", len(o.changes))
 	}
 }
+
+func TestRenameOverTheSpoolLimitKeepsTheSource(t *testing.T) {
+	o, err := New(&fakeBase{files: map[string]string{"a": "0123456789"}}, WithSpool(t.TempDir()), WithLimits(Limits{MaxSpool: 5}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Rename("a", "b"); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Rename over MaxSpool: %v", err)
+	}
+	mustRead(t, o, "a", "0123456789")
+	if _, err := o.ReadFile("b"); err == nil {
+		t.Fatal("a refused rename created the target")
+	}
+}
