@@ -415,3 +415,22 @@ func TestTheLiveCountFollowsEveryChange(t *testing.T) {
 		t.Fatalf("nothing live is left, but below = %v", o.below)
 	}
 }
+
+func TestReplacingATombstoneCountsOnce(t *testing.T) {
+	o, _ := newOverlay(t, map[string]string{"d/a": "1"})
+	if err := o.WriteFile("d/b", []byte("2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.DeleteFile("d/a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := o.below["d"]; got != 1 {
+		t.Fatalf("one live change below d, counted %d", got)
+	}
+	if err := o.WriteFile("d/a", []byte("3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := o.below["d"]; got != 2 {
+		t.Fatalf("two live changes below d, counted %d", got)
+	}
+}
