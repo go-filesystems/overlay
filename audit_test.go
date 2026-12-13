@@ -253,3 +253,82 @@ func TestWriteFileRefusesADirectory(t *testing.T) {
 		t.Fatalf("a refused write left %d spool files", n)
 	}
 }
+
+func TestAnAlreadyDeletedPathIsNotThereToDeleteAgain(t *testing.T) {
+	o, _ := newOverlay(t, map[string]string{"a": "1", "d/f": "x"})
+	if err := o.DeleteFile("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.DeleteFile("a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second DeleteFile: %v", err)
+	}
+	if err := o.DeleteDir("d"); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.DeleteDir("d"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second DeleteDir: %v", err)
+	}
+	if err := o.Rename("a", "z"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Rename of a deleted file: %v", err)
+	}
+}
+
+func TestNamelessPathsAreRefusedByName(t *testing.T) {
+	o, _ := newOverlay(t, map[string]string{"a": "1"})
+	for _, p := range []string{"", ".", "/", "x/.."} {
+		for what, err := range map[string]error{
+			"DeleteDir":   o.DeleteDir(p),
+			"DeleteFile":  o.DeleteFile(p),
+			"Rename from": o.Rename(p, "z"),
+			"Rename to":   o.Rename("a", p),
+		} {
+			if err == nil || errors.Is(err, ErrNotFound) {
+				t.Fatalf("%s(%q): want the no-name refusal, got %v", what, p, err)
+			}
+		}
+	}
+	mustRead(t, o, "a", "1")
+	if len(o.changes) != 0 {
+		t.Fatalf("refusals left %d changes", len(o.changes))
+	}
+}
+
+func TestRenameAfterCloseIsClosed(t *testing.T) {
+	o, _ := newOverlay(t, map[string]string{"a": "1"})
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Rename("a", "b"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Rename after Close: %v", err)
+	}
+}
+
+func TestAWorkingCopyCannotBeRenamedOntoADirectory(t *testing.T) {
+	o, _ := newOverlay(t, map[string]string{"d/f": "x"})
+	if err := o.WriteFile("w", []byte("body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Rename("w", "d"); !errors.Is(err, ErrIsDirectory) {
+		t.Fatalf("Rename of a working copy onto a directory: %v", err)
+	}
+	mustRead(t, o, "w", "body")
+	mustRead(t, o, "d/f", "x")
+}
+
+// unreadable lists and stats a file but cannot read it.
+type unreadable struct{ *fakeBase }
+
+func (unreadable) ReadFile(string) ([]byte, error) { return nil, errors.New("unreadable") }
+
+func TestRenameOfAnUnreadableBaseFileChangesNothing(t *testing.T) {
+	o, err := New(unreadable{&fakeBase{files: map[string]string{"a": "1"}}}, WithSpool(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Rename("a", "b"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("Rename of an unreadable file: %v", err)
+	}
+	if len(o.changes) != 0 {
+		t.Fatalf("a failed rename left %d changes", len(o.changes))
+	}
+}
