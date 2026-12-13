@@ -18,6 +18,16 @@ func noLossReadable(o *Overlay) map[string]string {
 	return out
 }
 
+func noLossStat(o *Overlay) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range noLossPaths {
+		if _, err := o.Stat(p); err == nil {
+			out[p] = true
+		}
+	}
+	return out
+}
+
 func TestWriteBelowADeletedDirectoryIsRefusedAndMkDirLosesNothing(t *testing.T) {
 	o, _ := newOverlay(t, map[string]string{"d/s": "secret"})
 	if err := o.DeleteDir("d"); err != nil {
@@ -56,6 +66,37 @@ func TestRenameOfAFileIntoItselfOrBelowADeletedDirectoryIsRefused(t *testing.T) 
 	}
 }
 
+func TestMkDirBelowADeletedDirectoryOrAFileIsRefused(t *testing.T) {
+	o, _ := newOverlay(t, map[string]string{"d/s": "secret", "a": "1"})
+	if err := o.DeleteDir("d"); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.MkDir("d/x", 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("MkDir below a deleted directory: %v", err)
+	}
+	if _, err := o.Stat("d/x"); err == nil {
+		t.Fatal("d/x exists though its parent is deleted")
+	}
+	if err := o.MkDir("d", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.MkDir("d/x", 0); err != nil {
+		t.Fatalf("MkDir below the remade directory: %v", err)
+	}
+	if err := o.MkDir("a/x", 0); !errors.Is(err, ErrNotDirectory) {
+		t.Fatalf("MkDir below a base file: %v", err)
+	}
+	if err := o.WriteFile("w", []byte("w"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.MkDir("w/x", 0); !errors.Is(err, ErrNotDirectory) {
+		t.Fatalf("MkDir below a written file: %v", err)
+	}
+	if _, err := o.Stat("w/x"); err == nil {
+		t.Fatal("w/x exists below a file")
+	}
+}
+
 func TestWriteBelowAFileIsRefused(t *testing.T) {
 	o, _ := newOverlay(t, map[string]string{"a": "1"})
 	if err := o.WriteFile("a/c", []byte("x"), 0); !errors.Is(err, ErrNotDirectory) {
@@ -86,6 +127,7 @@ func FuzzNoLoss(f *testing.F) {
 			p := noLossPaths[int(ops[i+1])%len(noLossPaths)]
 			to := noLossPaths[(int(ops[i+1])/8)%len(noLossPaths)]
 			before := noLossReadable(o)
+			seenBefore := noLossStat(o)
 			var err error
 			op := ops[i] % 5
 			switch op {
@@ -101,6 +143,16 @@ func FuzzNoLoss(f *testing.F) {
 				err = o.Rename(p, to)
 			}
 			after := noLossReadable(o)
+			// A MkDir that succeeds, and any operation that fails, makes no
+			// path stop existing (directories included, which hold no bytes).
+			if op == 3 || err != nil {
+				seenAfter := noLossStat(o)
+				for name := range seenBefore {
+					if !seenAfter[name] {
+						t.Fatalf("op %d(%s) = %v made %s stop existing", op, p, err, name)
+					}
+				}
+			}
 			for name, body := range before {
 				if _, ok := after[name]; ok {
 					continue

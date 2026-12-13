@@ -422,6 +422,10 @@ func (o *Overlay) MkDir(p string, perm os.FileMode) error {
 	if cp == "" || cp == "." {
 		return errors.New("overlay: a directory with no name")
 	}
+	// mkdir(2): a parent that is deleted is ENOENT, one that is a file ENOTDIR.
+	if err := o.checkParents(cp); err != nil {
+		return err
+	}
 	c, gone := o.lookup(cp)
 	if !gone && c != nil {
 		return ErrExists
