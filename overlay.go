@@ -411,6 +411,10 @@ func (o *Overlay) MkDir(p string, perm os.FileMode) error {
 			return ErrExists
 		}
 	}
+	// A directory that exists only through the changes beneath it exists.
+	if c == nil && o.below[cp] > 0 {
+		return ErrExists
+	}
 	if perm == 0 {
 		perm = 0o755
 	}

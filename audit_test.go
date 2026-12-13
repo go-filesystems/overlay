@@ -434,3 +434,28 @@ func TestReplacingATombstoneCountsOnce(t *testing.T) {
 		t.Fatalf("two live changes below d, counted %d", got)
 	}
 }
+
+func TestMkDirOverADirectoryMadeOfChildrenKeepsThem(t *testing.T) {
+	o, _ := newOverlay(t, map[string]string{"d/s": "s"})
+	if err := o.DeleteDir("d"); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.MkDir("d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.WriteFile("d/x/f", []byte("f"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.MkDir("d/x", 0o755); !errors.Is(err, ErrExists) {
+		t.Fatalf("MkDir over d/x: %v", err)
+	}
+	mustRead(t, o, "d/x/f", "f")
+	// and the same where no deletion is involved
+	if err := o.WriteFile("n/m/f", []byte("g"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.MkDir("n/m", 0o755); !errors.Is(err, ErrExists) {
+		t.Fatalf("MkDir over n/m: %v", err)
+	}
+	mustRead(t, o, "n/m/f", "g")
+}
