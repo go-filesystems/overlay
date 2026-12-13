@@ -113,7 +113,20 @@ checks that; `FuzzSealBase` drives `Seal` over hostile listings).
 |---|---|
 | symbolic links | `ReadLink` asks the base; nothing in the upper layer makes links |
 | in-place mutation of the base | never — the base is read, and only read |
-| `Rename` | a read and two writes, which is what it costs here |
+| `Rename` of a directory | refused with `ErrIsDirectory`: moving one would re-root everything the base holds beneath it |
+| symlinks, owners, mtimes in `Seal` | the sealed entries carry name, mode and bytes only |
+
+## Deleting and renaming
+
+`Rename` is one critical section: a file with a working copy moves its spool
+entry (no bytes are copied), a file still in the base is read once and written,
+and a path renamed onto itself does nothing, as rename(2) says (it used to
+delete the file). `DeleteDir` deletes the directory with everything beneath it,
+changed children included, and answers `ErrNotFound` for a path that is not
+there and `ErrNotDirectory` for a file; `DeleteFile` answers `ErrIsDirectory`
+for a directory. A directory made again where one was deleted is opaque, as in
+overlayfs: it starts empty and the deleted content does not come back, in reads,
+listings or the sealed archive. `WriteFile` over a directory is `ErrIsDirectory`.
 
 ## Licence
 

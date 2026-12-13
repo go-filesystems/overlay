@@ -168,12 +168,12 @@ func TestRewritingAFileDoesNotLeakTheOldCopy(t *testing.T) {
 }
 
 func TestDeleteDirReleasesTheDirectoryEntryOnly(t *testing.T) {
-	// A tombstone replacing a working copy frees it (DeleteDir on a file path).
+	// A tombstone frees the working copies of the directory it deletes.
 	o, _ := newOverlay(t, map[string]string{})
-	if err := o.WriteFile("f", []byte("abc"), 0o644); err != nil {
+	if err := o.WriteFile("d/f", []byte("abc"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := o.DeleteDir("f"); err != nil {
+	if err := o.DeleteDir("d"); err != nil {
 		t.Fatal(err)
 	}
 	if n := spoolFiles(t, o); n != 0 || o.spoolBytes != 0 {
@@ -291,6 +291,18 @@ func FuzzSpoolAccounting(f *testing.F) {
 		}
 		if n := spoolFiles(t, o); n != files {
 			t.Fatalf("spool holds %d files for %d working copies", n, files)
+		}
+		// The sealed archive says what the merged view says: nothing the view
+		// calls absent, and the bytes it reads.
+		r := &recorder{}
+		if err := o.Seal(r); err != nil {
+			t.Fatalf("Seal: %v", err)
+		}
+		for name, body := range r.files {
+			got, err := o.ReadFile(name)
+			if err != nil || string(got) != body {
+				t.Fatalf("sealed %q = %q but ReadFile says %q, %v", name, body, got, err)
+			}
 		}
 	})
 }
