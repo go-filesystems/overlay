@@ -377,3 +377,41 @@ func TestRenameOfABaseFileThatVanishedIsNotFound(t *testing.T) {
 		t.Fatalf("a failed rename left %d changes", len(o.changes))
 	}
 }
+
+func TestADirectoryMadeOfChildrenBelowARemadeOneIsADirectory(t *testing.T) {
+	o, _ := newOverlay(t, map[string]string{"d/s": "s"})
+	if err := o.DeleteDir("d"); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.MkDir("d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.WriteFile("d/x/f", []byte("f"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.WriteFile("d/x", []byte("over"), 0o644); !errors.Is(err, ErrIsDirectory) {
+		t.Fatalf("WriteFile over d/x: %v", err)
+	}
+	if err := o.DeleteDir("d/x"); err != nil {
+		t.Fatalf("DeleteDir d/x: %v", err)
+	}
+	if _, err := o.ReadFile("d/x/f"); err == nil {
+		t.Fatal("d/x/f survived the deletion of d/x")
+	}
+}
+
+func TestTheLiveCountFollowsEveryChange(t *testing.T) {
+	o, _ := newOverlay(t, map[string]string{"a": "1"})
+	if err := o.WriteFile("p/q/f", []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Rename("p/q/f", "p/g"); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.DeleteFile("p/g"); err != nil {
+		t.Fatal(err)
+	}
+	if len(o.below) != 0 {
+		t.Fatalf("nothing live is left, but below = %v", o.below)
+	}
+}

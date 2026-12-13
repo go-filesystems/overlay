@@ -124,10 +124,14 @@ type change struct {
 
 // Overlay is a read-only filesystem plus the changes made to it.
 type Overlay struct {
-	mu       sync.RWMutex
-	base     filesystem.Filesystem
-	spool    string
-	changes  map[string]*change
+	mu      sync.RWMutex
+	base    filesystem.Filesystem
+	spool   string
+	changes map[string]*change
+	// below counts, for each directory path, the live (not deleted) changes
+	// beneath it, so "a directory exists because something sits in it" is a map
+	// lookup and not a walk of every change.
+	below    map[string]int
 	seq      int
 	closed   bool
 	ownSpool bool
@@ -150,7 +154,7 @@ func New(base filesystem.Filesystem, opts ...Option) (*Overlay, error) {
 	if base == nil {
 		return nil, errors.New("overlay: no base filesystem")
 	}
-	o := &Overlay{base: base, changes: map[string]*change{}}
+	o := &Overlay{base: base, changes: map[string]*change{}, below: map[string]int{}}
 	for _, opt := range opts {
 		opt(o)
 	}
@@ -210,6 +214,12 @@ func hides(c *change) bool {
 func (o *Overlay) entryIsDir(cp string) (bool, error) {
 	c, gone := o.lookup(cp)
 	if gone {
+		// A tombstone at cp itself is final. Below a hiding ancestor (a deleted or
+		// remade directory) the base is shadowed, but a change written since still
+		// makes cp a directory.
+		if c == nil && o.below[cp] > 0 {
+			return true, nil
+		}
 		return false, ErrNotFound
 	}
 	if c != nil {
@@ -218,12 +228,34 @@ func (o *Overlay) entryIsDir(cp string) (bool, error) {
 	if st, err := o.base.Stat(cp); err == nil {
 		return st.Mode()&0o170000 == 0o040000, nil
 	}
-	for p, c := range o.changes {
-		if c.kind != kindGone && strings.HasPrefix(p, cp+"/") {
-			return true, nil
-		}
+	if o.below[cp] > 0 {
+		return true, nil
 	}
 	return false, ErrNotFound
+}
+
+// put records the change c at p, keeping below in step.
+func (o *Overlay) put(p string, c *change) {
+	o.unlive(p)
+	o.changes[p] = c
+	if c.kind != kindGone {
+		for d := path.Dir(p); d != "." && d != "/"; d = path.Dir(d) {
+			o.below[d]++
+		}
+	}
+}
+
+// unlive takes p's current change out of the below counts.
+func (o *Overlay) unlive(p string) {
+	old, ok := o.changes[p]
+	if !ok || old.kind == kindGone {
+		return
+	}
+	for d := path.Dir(p); d != "." && d != "/"; d = path.Dir(d) {
+		if o.below[d]--; o.below[d] <= 0 {
+			delete(o.below, d)
+		}
+	}
 }
 
 // dropBelow forgets every change under directory cp, freeing its working
@@ -232,6 +264,7 @@ func (o *Overlay) dropBelow(cp string) {
 	for p, c := range o.changes {
 		if strings.HasPrefix(p, cp+"/") {
 			o.release(c)
+			o.unlive(p)
 			delete(o.changes, p)
 		}
 	}
@@ -342,7 +375,7 @@ func (o *Overlay) writeLocked(cp string, data []byte, perm os.FileMode) error {
 		perm = 0o644
 	}
 	o.release(o.changes[cp])
-	o.changes[cp] = &change{kind: kindFile, spool: name, mode: perm, size: int64(len(data))}
+	o.put(cp, &change{kind: kindFile, spool: name, mode: perm, size: int64(len(data))})
 	o.spoolBytes += int64(len(data))
 	return nil
 }
@@ -387,7 +420,7 @@ func (o *Overlay) MkDir(p string, perm os.FileMode) error {
 		o.dropBelow(cp)
 	}
 	o.release(o.changes[cp])
-	o.changes[cp] = &change{kind: kindDir, mode: perm, opaque: gone}
+	o.put(cp, &change{kind: kindDir, mode: perm, opaque: gone})
 	return nil
 }
 
@@ -411,7 +444,7 @@ func (o *Overlay) DeleteFile(p string) error {
 		return ErrIsDirectory
 	}
 	o.release(o.changes[cp])
-	o.changes[cp] = &change{kind: kindGone}
+	o.put(cp, &change{kind: kindGone})
 	return nil
 }
 
@@ -437,7 +470,7 @@ func (o *Overlay) DeleteDir(p string) error {
 	// otherwise stay visible: lookup answers from the changes first.
 	o.dropBelow(cp)
 	o.release(o.changes[cp])
-	o.changes[cp] = &change{kind: kindGone}
+	o.put(cp, &change{kind: kindGone})
 	return nil
 }
 
@@ -472,8 +505,8 @@ func (o *Overlay) Rename(from, to string) error {
 	}
 	if c := o.changes[cf]; c != nil && c.kind == kindFile {
 		o.release(o.changes[ct])
-		o.changes[ct] = c
-		o.changes[cf] = &change{kind: kindGone}
+		o.put(ct, c)
+		o.put(cf, &change{kind: kindGone})
 		return nil
 	}
 	st, err := o.base.Stat(cf)
@@ -488,7 +521,7 @@ func (o *Overlay) Rename(from, to string) error {
 	if err := o.writeLocked(ct, data, perm); err != nil {
 		return err
 	}
-	o.changes[cf] = &change{kind: kindGone}
+	o.put(cf, &change{kind: kindGone})
 	return nil
 }
 
