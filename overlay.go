@@ -405,7 +405,7 @@ func (o *Overlay) DeleteFile(p string) error {
 	}
 	isDir, err := o.entryIsDir(cp)
 	if err != nil {
-		return err
+		return ErrNotFound // entryIsDir's only error
 	}
 	if isDir {
 		return ErrIsDirectory
